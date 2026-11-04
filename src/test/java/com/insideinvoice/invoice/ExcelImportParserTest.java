@@ -158,4 +158,32 @@ class ExcelImportParserTest {
         assertThatThrownBy(() -> parser.parse(file))
                 .hasMessageContaining("Invoice Register");
     }
+
+    @Test
+    @DisplayName("Empty-string cells in data rows count as empty, never NPE (UAT-003)")
+    void emptyStringCellsDoNotNpe() throws Exception {
+        MockMultipartFile file = workbook(wb -> {
+            Sheet s = wb.createSheet("Invoice Register");
+            Row h = s.createRow(0);
+            String[] cols = { "Invoice No", "Invoice Date", "Customer", "Item Name", "Qty", "Rate" };
+            for (int i = 0; i < cols.length; i++) h.createCell(i).setCellValue(cols[i]);
+            // Data row whose optional cells are empty strings (what spreadsheet
+            // exports produce for cleared cells) — must be read as empty.
+            Row r = s.createRow(1);
+            r.createCell(0).setCellValue("INV-300");
+            r.createCell(1).setCellValue("2026-10-01");
+            r.createCell(2).setCellValue("Delta Co");
+            r.createCell(3).setCellValue("");
+            r.createCell(4).setCellValue("");
+            r.createCell(5).setCellValue("");
+            // A fully empty-string row must be skipped, not crash the parse.
+            Row blank = s.createRow(2);
+            for (int i = 0; i < cols.length; i++) blank.createCell(i).setCellValue("");
+        });
+
+        List<ImportedInvoiceRow> rows = parser.parse(file);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getInvoiceNumber()).isEqualTo("INV-300");
+        assertThat(rows.get(0).getItems()).isEmpty();
+    }
 }

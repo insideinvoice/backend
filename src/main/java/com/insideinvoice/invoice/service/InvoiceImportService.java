@@ -23,9 +23,11 @@ import org.springframework.web.multipart.MultipartFile;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Bulk invoice import: validate an uploaded workbook (dry-run) or commit it.
@@ -105,6 +107,11 @@ public class InvoiceImportService {
         List<ImportRowReport> rows = new ArrayList<>();
         int skipped = 0;
         int blocked = 0;
+        // Invoice numbers already claimed by an earlier CREATE row in THIS
+        // workbook. Without this, a repeated number inside one file passed the
+        // DB existence check for both rows and the second save blew up the whole
+        // transaction with a 409 instead of skipping the row as documented.
+        Set<String> claimedNumbers = new HashSet<>();
 
         for (ImportedInvoiceRow row : parsed) {
             ImportRowReport report = new ImportRowReport();
@@ -121,14 +128,23 @@ public class InvoiceImportService {
                         + " — create the customer first or fix the GSTIN/name");
             }
 
-            boolean duplicate = row.getInvoiceNumber() != null && !row.getInvoiceNumber().isBlank()
-                    && invoiceRepository.existsByInvoiceNumberAndBusinessId(row.getInvoiceNumber().trim(), businessId);
-            if (duplicate) {
-                report.setWarnings(List.of("Invoice number " + row.getInvoiceNumber().trim()
-                        + " already exists — row will be skipped"));
+            boolean valid = errors.isEmpty();
+
+            String key = row.getInvoiceNumber() != null && !row.getInvoiceNumber().isBlank()
+                    ? row.getInvoiceNumber().trim() : null;
+            boolean duplicate = false;
+            if (key != null) {
+                if (invoiceRepository.existsByInvoiceNumberAndBusinessId(key, businessId)) {
+                    duplicate = true;
+                    report.setWarnings(List.of("Invoice number " + key
+                            + " already exists — row will be skipped"));
+                } else if (valid && !claimedNumbers.add(key)) {
+                    duplicate = true;
+                    report.setWarnings(List.of("Invoice number " + key
+                            + " appears earlier in this workbook — row will be skipped"));
+                }
             }
 
-            boolean valid = errors.isEmpty();
             report.setErrors(errors);
             report.setValid(valid);
             report.setItemCount(row.getItems() != null ? row.getItems().size() : 0);

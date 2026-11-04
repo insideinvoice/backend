@@ -300,9 +300,11 @@ public class ExcelImportParser {
 
     private boolean isEmpty(Row row, Map<String, Integer> header) {
         for (Integer col : header.values()) {
-            Cell cell = row.getCell(col);
-            if (cell != null && cell.getCellType() != CellType.BLANK
-                    && !asString(cell).isBlank()) return false;
+            // asString is null for BLANK cells, empty-string cells (trimToNull)
+            // and ERROR cells (#REF!/#N/A) — all of which must count as empty
+            // rather than NPE. Real workbooks contain all three.
+            String s = asString(row.getCell(col));
+            if (s != null && !s.isBlank()) return false;
         }
         return true;
     }

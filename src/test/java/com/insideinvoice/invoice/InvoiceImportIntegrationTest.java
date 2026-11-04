@@ -149,6 +149,26 @@ class InvoiceImportIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    @DisplayName("duplicate invoice number WITHIN one workbook: first row imports, second is skipped (UAT-004)")
+    void withinWorkbookDuplicateSkipped() throws Exception {
+        MockMultipartFile file = twoRowWorkbook("IMP-WB-1", "IMP-WB-1");
+
+        // Dry-run must already flag the second row — promising CREATE for both
+        // and then failing the whole commit with a 409 was the original bug.
+        ImportReport preview = invoiceImportService.validate(file, alice.getBusinessId());
+        assertThat(preview.getRows().get(0).getAction()).isEqualTo("CREATE");
+        assertThat(preview.getRows().get(1).getAction()).isEqualTo("SKIP");
+        assertThat(preview.getSkipped()).isEqualTo(1);
+
+        ImportReport report = invoiceImportService.commit(file, alice.getBusinessId(), alice.getId());
+        assertThat(report.getImported()).isEqualTo(1);
+        assertThat(report.getSkipped()).isEqualTo(1);
+        assertThat(report.getBlocked()).isZero();
+
+        assertThat(invoiceCountWithPrefix("IMP-WB-")).isEqualTo(1);
+    }
+
+    @Test
     @DisplayName("row with unknown customer is blocked in the report")
     void unknownCustomerIsBlocked() throws Exception {
         MockMultipartFile file;

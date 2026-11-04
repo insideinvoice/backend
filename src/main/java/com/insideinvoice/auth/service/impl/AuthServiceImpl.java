@@ -695,6 +695,12 @@ public class AuthServiceImpl implements AuthService {
         user.setRawPassword(request.getNewPassword());
         user.setMustChangePassword(false);
         userRepository.save(user);
+        // UAT-001: a password change must kill every existing session. A user
+        // changes their password precisely when they suspect compromise — a
+        // still-valid stolen JWT would defeat that entirely. Bumping
+        // tokenVersion invalidates all outstanding tokens immediately, the
+        // same mechanism the reset-password flow already uses.
+        revokeSessions(userId);
         log.info("Password changed for user: {}", user.getEmail());
 
         return ApiResponse.success("Password changed successfully");

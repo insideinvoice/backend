@@ -50,7 +50,27 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 // Personal Access Token: authenticate as the owning user. The
                 // resolve also RECORDS the hit (count + who called), so pass the
                 // calling client's address and User-Agent along (V52).
-                personalAccessTokenService.resolve(bearer, clientIp(request), userAgent(request)).ifPresent(pat -> {
+                //
+                // UAT-002: the token's SCOPES are enforced here, before it may
+                // authenticate at all. Until this check existed a read-only PAT
+                // ("invoices:read") acted as a full session — it could create and
+                // delete every resource and even mint new all-powerful PATs. The
+                // model is "<resource>:<read|write>" (resource = first path segment
+                // after /api/); safe methods need :read, unsafe ones :write, and
+                // anything unmatched fails closed.
+                java.util.Optional<PersonalAccessToken> maybePat =
+                        personalAccessTokenService.resolve(bearer, clientIp(request), userAgent(request));
+                if (maybePat.isPresent()) {
+                    PersonalAccessToken pat = maybePat.get();
+                    String denial = patScopeDenial(pat, request.getMethod(), request.getRequestURI());
+                    if (denial != null) {
+                        // Never authenticate a scope-denied token: the client gets an
+                        // explicit 403 (not a confusing 401/404 from downstream).
+                        log.warn("PAT {} denied on {} {} — {}",
+                                pat.getTokenPrefix(), request.getMethod(), request.getRequestURI(), denial);
+                        writeScopeDenied(response, denial);
+                        return;
+                    }
                     try {
                         UserDetails userDetails = customUserDetailsService.loadUserById(pat.getUserId());
                         UsernamePasswordAuthenticationToken authentication =
@@ -61,7 +81,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     } catch (Exception e) {
                         log.warn("Could not authenticate PAT for user {}", pat.getUserId(), e);
                     }
-                });
+                }
             } else if (StringUtils.hasText(bearer)) {
                 String jwt = bearer;
                 if (jwtTokenProvider.validateToken(jwt)) {
@@ -116,6 +136,88 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    /**
+     * Surfaces a PAT must never act on: purely public endpoints. The token is
+     * ignored there (the call proceeds anonymously), so a client that sends its
+     * PAT header globally keeps working against login/contact/share URLs.
+     */
+    private static boolean isAnonymousSurface(String path) {
+        return path.startsWith("/api/public/")
+                || path.startsWith("/api/contact")
+                || path.equals("/api/email/inbound")
+                || path.equals("/api/heartbeat")
+                || path.startsWith("/actuator/")
+                || path.startsWith("/swagger-ui")
+                || path.startsWith("/v3/api-docs");
+    }
+
+    /**
+     * UAT-002 scope gate. Returns {@code null} when the token may act on the
+     * request, otherwise the reason it may not.
+     *
+     * <p>Model: scopes are {@code <resource>:<read|write>} where resource is the
+     * first path segment after {@code /api/} (invoices, customers, ...). Safe
+     * methods (GET/HEAD/OPTIONS) require {@code :read}, unsafe ones {@code :write}.
+     * Everything not explicitly granted fails closed. Two surfaces are session-only
+     * regardless of scopes: PAT management (a token must never mint new tokens —
+     * that would be instant privilege escalation) and every auth flow except
+     * {@code GET /api/auth/me} (read-only introspection), because a password change
+     * or logout driven by an API key would take over or kill the owner's sessions.</p>
+     */
+    private static String patScopeDenial(PersonalAccessToken pat, String method, String path) {
+        if (isAnonymousSurface(path)) {
+            return null;
+        }
+        if (path.startsWith("/api/auth")) {
+            boolean introspection = "GET".equalsIgnoreCase(method) && path.equals("/api/auth/me");
+            return introspection ? null : "auth flows require a session token";
+        }
+        if (path.startsWith("/api/pats")) {
+            return "PAT management requires a session token";
+        }
+        String resource = firstApiResource(path);
+        if (resource == null) {
+            return "no matching scope";
+        }
+        boolean safeMethod = "GET".equalsIgnoreCase(method)
+                || "HEAD".equalsIgnoreCase(method)
+                || "OPTIONS".equalsIgnoreCase(method);
+        String needed = resource + (safeMethod ? ":read" : ":write");
+        String scopes = pat.getScopes() == null ? "" : pat.getScopes().toLowerCase(java.util.Locale.ROOT);
+        for (String granted : scopes.split(",")) {
+            if (granted.trim().equals(needed)) {
+                return null;
+            }
+        }
+        return "missing scope " + needed;
+    }
+
+    /** First path segment after {@code /api/}, e.g. {@code invoices} for /api/invoices/5/share. */
+    private static String firstApiResource(String path) {
+        if (!path.startsWith("/api/") || path.length() <= 5) {
+            return null;
+        }
+        String rest = path.substring(5);
+        int slash = rest.indexOf('/');
+        String resource = slash >= 0 ? rest.substring(0, slash) : rest;
+        if (resource.isEmpty()) {
+            return null;
+        }
+        // The resource name lands in the 403 message; keep it to a safe charset.
+        return resource.replaceAll("[^a-zA-Z0-9_-]", "");
+    }
+
+    /** Explicit 403 for a scope-denied PAT, shaped like the global error handler. */
+    private void writeScopeDenied(HttpServletResponse response, String reason) throws IOException {
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setHeader("WWW-Authenticate", "Bearer error=\"insufficient_scope\"");
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+        String safeReason = reason.replace("\\", "").replace("\"", "");
+        response.getWriter().write("{\"success\":false,\"message\":\"Token not allowed: "
+                + safeReason + "\",\"timestamp\":\"" + java.time.Instant.now() + "\"}");
     }
 
     private String extractBearer(HttpServletRequest request) {
