@@ -128,7 +128,7 @@ Required variables — and **where to get each one** if you don't have it:
 
 | Variable | Where to get it |
 |----------|-----------------|
-| `DB_URL` · `DB_USERNAME` · `DB_PASSWORD` | [console.neon.tech](https://console.neon.tech) → project → **Connection details** (use the pooled host: `jdbc:postgresql://<host>/neondb?sslmode=require`; reset the password in the same panel if forgotten) |
+| `DB_URL` · `DB_USERNAME` · `DB_PASSWORD` | [console.neon.tech](https://console.neon.tech) → project → **Connection details** (use the pooled host). You can paste the **full connection string** (`postgresql://user:pass@host/db?...`) straight into the script — it derives all three. Reset the password in the same panel if forgotten. |
 | `JWT_SECRET` | No site — generate: `openssl rand -base64 48` |
 | `RESEND_API_KEY` | [resend.com/api-keys](https://resend.com/api-keys) → Create |
 | `GOOGLE_DRIVE_CLIENT_ID` · `GOOGLE_DRIVE_CLIENT_SECRET` | [console.cloud.google.com/apis/credentials](https://console.cloud.google.com/apis/credentials) → **OAuth 2.0 Client IDs** |
@@ -136,30 +136,55 @@ Required variables — and **where to get each one** if you don't have it:
 | `GOOGLE_DRIVE_ROOT_FOLDER_ID` | Last path segment of your Drive folder URL: `drive.google.com/drive/folders/<ID>` |
 | `BACKUP_ENCRYPTION_KEY` | No site — generate: `openssl rand -hex 32` |
 
-**To deploy / feed / rotate them:** run the standalone script (stdlib-only,
-no installs):
+### How to run the deploy script (`set-railway-secrets.py`)
+
+Standalone, **Python 3 stdlib only** (no `pip install`). It signs in to Railway,
+pushes credentials, deploys, generates a domain, health-checks the app, and
+updates the frontend URL — one run.
+
+**1. First-time setup (once per machine)**
+
+```bash
+git clone https://github.com/insideinvoice/backend.git
+cd backend
+
+cp railway-creds.env.example railway-creds.env
+# open railway-creds.env and fill in your values (or fill them during the run)
+```
+
+> `railway-creds.env` is gitignored — it stays on your machine only. Never commit it.
+
+**2. Run**
 
 ```bash
 python3 set-railway-secrets.py            # full interactive run
 python3 set-railway-secrets.py --dry-run  # validate + show the plan, change nothing
 ```
 
-It walks you through: **Railway sign-in** (email + API token, verified against
-the API) → **GitHub repo** (default `insideinvoice/backend`) → optional
-**per-key credential rotation** (shows each current value; Enter keeps it,
-typing replaces it — for the DB trio, paste the **full Neon connection
-string** once and `DB_URL` + `DB_USERNAME` + `DB_PASSWORD` are derived from
-it — saved back to `railway-creds.env`) → finds or creates the
-Railway service for that repo → sets all variables → **deploys automatically**
-→ **generates a public domain** if missing → **health-checks**
-`/api/heartbeat` until the app answers `200 {"status":"UP"}` → **updates the
-frontend**: clones `insideinvoice/ui`, writes that domain into
-`.env.production` (`VITE_API_BASE_URL`), commits and pushes — Netlify
-rebuilds the site automatically. Skip the last step with `--skip-frontend`,
-or point it at another UI repo with `--frontend-repo URL`.
+**3. What it asks (in order)**
 
-Copy `railway-creds.env.example` → `railway-creds.env` once, fill it with your
-rotated credentials; edit that file whenever a credential changes and re-run.
+1. **Railway sign-in** — your Railway email + API token (hidden). The token is verified against the API before anything else. (You can skip the prompts with `RAILWAY_TOKEN=... python3 set-railway-secrets.py`.)
+2. **GitHub repo** — press Enter for the default `https://github.com/insideinvoice/backend.git`.
+3. **Rotate any credentials now?** — `y` walks every key (shows the current value; **Enter keeps it**, typing a new value replaces it) and saves back to `railway-creds.env`.
+   - **DB shortcut:** at the `DB_URL` prompt, paste the **full Neon connection string** in one go —
+     `postgresql://user:pass@host/db?sslmode=require&channel_binding=require`
+     — and the script derives `DB_URL` + `DB_USERNAME` + `DB_PASSWORD` automatically (no key-by-key).
+4. **Target** — picks the existing Railway service for that repo, or lets you create one.
+5. **Proceed?** — confirm, then it sets all variables, deploys, generates a public domain if missing, and health-checks `GET https://<domain>/api/heartbeat` until `200 {"status":"UP"}`.
+6. **Frontend sync** — points `insideinvoice/ui` `.env.production` (`VITE_API_BASE_URL`) at the new domain, commits and pushes (Netlify rebuilds automatically).
+
+**Options**
+
+| Flag | What it does |
+|------|--------------|
+| `--dry-run` | Validate creds + show the plan, change nothing |
+| `--no-deploy` | Set variables only (no deploy / domain / health check) |
+| `--yes` | Skip confirmations (and the rotation question) |
+| `--skip-frontend` | Don't update the UI repo's `.env.production` |
+| `--frontend-repo URL` | Point a different UI repo at the new domain |
+| `--file PATH` | Use a different creds file |
+
+**To rotate a credential later:** edit `railway-creds.env` (or re-run and answer `y` to rotate), then run the script again — the file always wins over the Railway dashboard.
 
 ### Backup
 
