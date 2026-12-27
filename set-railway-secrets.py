@@ -26,6 +26,7 @@ import getpass
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -34,6 +35,39 @@ import urllib.request
 API_URL = "https://backboard.railway.com/graphql/v2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CREDS_FILE = os.path.join(HERE, "railway-creds.env")
+
+
+def _build_ssl_context():
+    """Locate a working CA bundle.
+
+    python.org Pythons on macOS ship WITHOUT a CA bundle, so urllib fails with
+    'SSL: CERTIFICATE_VERIFY_FAILED'. Walk known bundle locations instead of
+    assuming Python's own defaults work.
+    """
+    candidates = []
+    try:
+        import certifi  # pip-installed, preferred when present
+        candidates.append(certifi.where())
+    except ImportError:
+        pass
+    candidates += [
+        "/etc/ssl/cert.pem",                     # macOS system trust bundle
+        "/etc/ssl/certs/ca-certificates.crt",    # Debian / Ubuntu
+        "/etc/pki/tls/certs/ca-bundle.crt",      # RHEL / Fedora / Amazon Linux
+        "/opt/homebrew/etc/openssl@3/cert.pem",  # Homebrew (Apple Silicon)
+        "/usr/local/etc/openssl/cert.pem",       # Homebrew (Intel) / old pythons
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+            try:
+                return ssl.create_default_context(cafile=path), path
+            except (OSError, ssl.SSLError, ValueError):
+                continue
+    # Last resort: whatever Python's own defaults say (works on most Linux).
+    return ssl.create_default_context(), None
+
+
+SSL_CONTEXT, CA_SOURCE = _build_ssl_context()
 
 # Every variable the sanitized application.yml / application-prod.yaml resolve.
 REQUIRED_KEYS = [
@@ -113,7 +147,7 @@ class RailwayClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=30, context=SSL_CONTEXT) as resp:
                     body = json.loads(resp.read().decode())
             except urllib.error.HTTPError as e:
                 if e.code == 429:
@@ -433,6 +467,11 @@ def main():
     args = parser.parse_args()
 
     print(_c("1;35", "Inside Invoice → Railway credential feeder"))
+    if CA_SOURCE:
+        info(f"TLS CA bundle: {CA_SOURCE}")
+    else:
+        warn("No CA bundle found — using Python defaults. If you see "
+             "'CERTIFICATE_VERIFY_FAILED', run: pip3 install certifi")
 
     # 1) Creds file -------------------------------------------------------- #
     step("Reading credentials file")
