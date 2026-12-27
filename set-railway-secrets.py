@@ -11,7 +11,10 @@ Standalone. Python 3 stdlib only (no pip installs). Flow:
   2. GitHub repo    — asks which project to deploy; default is
                       https://github.com/insideinvoice/backend.git
   3. Rotate?        — optionally walks EVERY credential, shows the current
-                      value, Enter keeps it / typing replaces it; the updated
+                      value, Enter keeps it / typing replaces it; for the DB
+                      trio you can paste the FULL Neon connection string
+                      once (postgresql://...) and DB_URL, DB_USERNAME and
+                      DB_PASSWORD are all derived from it. The updated
                       values are saved back to railway-creds.env.
   4. Target         — finds the Railway service already connected to that repo,
                       or creates a new project + service for it.
@@ -49,6 +52,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API_URL = "https://backboard.railway.com/graphql/v2"
@@ -115,6 +119,13 @@ REQUIRED_KEYS = [
 PLACEHOLDER_RE = re.compile(r"change[-_]?me|your[-_]|placeholder|xxxxx|<.*>|\.\.\.$", re.I)
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# The DB trio can be derived from ONE pasted Neon connection string
+# (postgresql://user:pass@host/db?...) instead of asked key by key.
+DB_KEYS = ("DB_URL", "DB_USERNAME", "DB_PASSWORD")
+# pgjdbc tuning the app relies on. Appended when deriving DB_URL from a
+# pasted snippet so the derived value never drops them.
+DB_URL_EXTRA_PARAMS = "socketTimeout=30&connectTimeout=10&tcpKeepAlive=true"
 
 TERMINAL_OK = {"SUCCESS"}
 TERMINAL_WARN = {"SUPERSEDED", "REMOVED"}
@@ -528,9 +539,13 @@ def collect_creds_issues(values):
     can be recovered without digging through docs.
     """
     hints = {
-        "DB_URL": "get it from https://console.neon.tech (Connection details)",
-        "DB_USERNAME": "get it from https://console.neon.tech (Connection details)",
-        "DB_PASSWORD": "get it from https://console.neon.tech (reset it there if forgotten)",
+        "DB_URL": "get it from https://console.neon.tech (Connection details) "
+                  "— or paste the full postgresql:// snippet when the script asks",
+        "DB_USERNAME": "get it from https://console.neon.tech (Connection details) "
+                       "— or paste the full postgresql:// snippet when the script asks",
+        "DB_PASSWORD": "get it from https://console.neon.tech (reset it there if "
+                       "forgotten) — or paste the full postgresql:// snippet when "
+                       "the script asks",
         "JWT_SECRET": "generate locally: openssl rand -base64 48",
         "RESEND_API_KEY": "get it from https://resend.com/api-keys",
         "GOOGLE_DRIVE_ROOT_FOLDER_ID": "last part of the Drive folder URL: "
@@ -616,13 +631,68 @@ def write_creds_file(path, values):
     os.replace(tmp, path)
 
 
+def parse_conn_str(text):
+    """Parse a Neon/libpq connection string into the DB_* triple.
+
+    Accepts postgresql://user:pass@host[:port]/db?params — also postgres://
+    and a jdbc:postgresql:// prefix. Returns a dict with whichever keys it
+    could determine (DB_URL whenever the host parses, DB_USERNAME and
+    DB_PASSWORD when the paste carries them), or None when the text isn't
+    a connection string at all.
+    """
+    text = (text or "").strip().strip("'\"")
+    if text.lower().startswith("jdbc:"):
+        text = text[5:]
+    m = re.match(
+        r"^(?:postgresql|postgres)://"
+        r"(?:(?P<user>[^@:/\s]*)(?::(?P<pw>[^@/\s]*))?@)?"
+        r"(?P<host>[^:/\s?]+)"
+        r"(?::(?P<port>\d+))?"
+        r"(?:/(?P<db>[^?\s]*))?"
+        r"(?:\?(?P<query>.*))?$",
+        text, re.I,
+    )
+    if not m:
+        return None
+    host = m.group("host")
+    if "." not in host:  # "hello", "x://y" — not a real host
+        return None
+    params = [p for p in (m.group("query") or "").split("&") if p]
+    have = {p.split("=", 1)[0] for p in params}
+    for extra in DB_URL_EXTRA_PARAMS.split("&"):
+        if extra.split("=", 1)[0] not in have:
+            params.append(extra)
+    jdbc = f"jdbc:postgresql://{host}"
+    if m.group("port"):
+        jdbc += f":{m.group('port')}"
+    jdbc += "/" + (m.group("db") or "neondb")
+    if params:
+        jdbc += "?" + "&".join(params)
+    out = {"DB_URL": jdbc}
+    if m.group("user"):
+        out["DB_USERNAME"] = urllib.parse.unquote(m.group("user"))
+    if m.group("pw") is not None:
+        out["DB_PASSWORD"] = urllib.parse.unquote(m.group("pw"))
+    return out
+
+
 def rotate_creds(values, path):
-    """Walk every credential: show current, Enter keeps, typing replaces."""
+    """Walk every credential: show current, Enter keeps, typing replaces.
+
+    For the DB trio, pasting the FULL Neon connection string at any of the
+    three keys derives all of them in one shot — no key-by-key entry.
+    """
     step("Rotate credentials")
     print("  The current value is shown for each key.")
     print("  Press Enter to keep it, or type a replacement then Enter.")
+    print("  DB tip: paste the FULL Neon connection string (postgresql://...)"
+          "\n  at any DB_* key to set DB_URL + DB_USERNAME + DB_PASSWORD at once.")
     updated = dict(values)
+    derived = set()
     for key in REQUIRED_KEYS:
+        if key in derived:
+            print(f"\n  {key}: set from the pasted connection string")
+            continue
         current = values.get(key, "")
         print(f"\n  {key}")
         print(f"    current: {current}")
@@ -630,11 +700,24 @@ def rotate_creds(values, path):
             new = input("    new    : ").strip()
         except EOFError:
             new = ""
-        if new:
-            updated[key] = new
-            print("    -> updated")
-        else:
+        if not new:
             print("    -> kept")
+            continue
+        parsed = parse_conn_str(new) if key in DB_KEYS else None
+        if parsed:
+            updated.update(parsed)
+            derived.update(k for k in DB_KEYS if parsed.get(k))
+            shown = ", ".join(k for k in DB_KEYS if k in derived)
+            print(f"    -> connection string parsed — set {shown}")
+            for k in DB_KEYS:
+                if k in derived and k != key:
+                    print(f"       {k} = {updated.get(k, '')}")
+            continue
+        if key in DB_KEYS and new.lower().startswith(("postgres", "jdbc")):
+            warn("That looked like a connection string but didn't parse — "
+                 "set this key to a plain value instead.")
+        updated[key] = new
+        print("    -> updated")
     write_creds_file(path, updated)
     ok(f"Saved to {os.path.basename(path)}")
     errors = collect_creds_issues(updated)
