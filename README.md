@@ -49,7 +49,7 @@ docker stop insideinvoice-db
 
 **Step 1: Dump from Neon prod (run in terminal):**
 ```bash
-/opt/homebrew/opt/postgresql@18/bin/pg_dump "postgresql://neondb_owner:YOUR_NEON_PASSWORD@ep-proud-sky-b48o74qh.c-6.us-east-2.aws.neon.tech/neondb?sslmode=require" --no-privileges --no-owner -f /tmp/prod.sql
+/opt/homebrew/opt/postgresql@18/bin/pg_dump "postgresql://neondb_owner:YOUR_NEON_PASSWORD@<YOUR_NEON_HOST>/neondb?sslmode=require" --no-privileges --no-owner -f /tmp/prod.sql
 ```
 
 **Step 2: Drop existing tables (if any):**
