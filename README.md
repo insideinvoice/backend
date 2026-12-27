@@ -119,11 +119,32 @@ export APP_MAIL_RESEND_API_KEY=re_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 > Note: The backend `EmailService` reads this via `@Value("${app.mail.resend-api-key:}")`, which maps to the `APP_MAIL_RESEND_API_KEY` environment variable.
 ### Production Environment Variables (Railway)
+
+All credentials live as **service variables on Railway** — never in the repo.
+The app reads them via strict `${...}` placeholders and refuses to boot in prod
+if `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` or `JWT_SECRET` are missing.
+
+Required variables:
+
 ```
-DATABASE_URL=jdbc:postgresql://ep-xxx.neon.tech/inside_invoice?sslmode=require
-DATABASE_USERNAME=your_neon_user
-DATABASE_PASSWORD=your_neon_password
-SPRING_PROFILES_ACTIVE=prod
+DB_URL                          # jdbc:postgresql://<neon-host>/neondb?sslmode=require
+DB_USERNAME
+DB_PASSWORD
+JWT_SECRET                      # >= 32 chars: openssl rand -base64 48
+RESEND_API_KEY                  # raw key (re_...) or its base64 form
+GOOGLE_DRIVE_ROOT_FOLDER_ID
+GOOGLE_DRIVE_CLIENT_ID
+GOOGLE_DRIVE_CLIENT_SECRET
+GOOGLE_DRIVE_REFRESH_TOKEN
+BACKUP_ENCRYPTION_KEY           # 64 hex chars: openssl rand -hex 32
+```
+
+**To feed or change them:** edit `railway-creds.env` (copy it once from
+`railway-creds.env.example`), then run:
+
+```bash
+python3 set-railway-secrets.py            # asks for token, picks project, sets + restarts
+python3 set-railway-secrets.py --dry-run  # validate and show the plan only
 ```
 
 ### Backup

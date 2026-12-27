@@ -18,8 +18,9 @@ DB_NAME="inside_invoice"
 DB_USER="postgres"
 DB_PASSWORD="postgres"
 
-# Your encryption key (same as in application.yml)
-ENCRYPTION_KEY="475cdadfe93e31872f0deddfa46d5b2cd7a04c2600e6c3d6663230f23be0f6b6"
+# Your encryption key — read from the environment, never committed.
+# export BACKUP_ENCRYPTION_KEY='<64-hex backup encryption key>'
+ENCRYPTION_KEY="${BACKUP_ENCRYPTION_KEY:?Export BACKUP_ENCRYPTION_KEY first (the 64-hex backup encryption key)}"
 
 echo "=== Step 1: Decrypt backup ==="
 java -cp target/inside-invoice-1.0.0.jar \

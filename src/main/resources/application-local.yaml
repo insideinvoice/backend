@@ -1,8 +1,10 @@
 spring:
   datasource:
-    url: jdbc:postgresql://localhost:5433/inside_invoice?socketTimeout=30&connectTimeout=10&tcpKeepAlive=true
-    username: insideinvoice
-    password: invoiceinside
+    # Local dev defaults — override by exporting DB_URL / DB_USERNAME /
+    # DB_PASSWORD before starting. Never used in prod (profile never active there).
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/inside_invoice?socketTimeout=30&connectTimeout=10&tcpKeepAlive=true}
+    username: ${DB_USERNAME:insideinvoice}
+    password: ${DB_PASSWORD:invoiceinside}
     driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: 10
@@ -27,6 +29,9 @@ app:
   frontend-base-url: http://localhost:5173
   # Local-only convenience: seed invoiceinside on a fresh dev DB. Never on in prod.
   seed-default-admin: true
+  jwt:
+    # Local default so the local profile boots without any env setup.
+    secret: ${JWT_SECRET:local-dev-only-jwt-secret-0123456789abcdef}
 
 backup:
   enabled: false

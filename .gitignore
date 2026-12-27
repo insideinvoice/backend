@@ -26,3 +26,5 @@ logs/
 .env
 .env.local
 local-secrets.yml
+railway-creds.env
+__pycache__/

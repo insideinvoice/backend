@@ -27,6 +27,11 @@ services:
       DB_URL: jdbc:postgresql://db:5432/inside_invoice
       DB_USERNAME: postgres
       DB_PASSWORD: postgres
+      # Local-compose only: a throwaway JWT key (>= 32 chars) so the strict
+      # ${JWT_SECRET} placeholder resolves without real credentials.
+      JWT_SECRET: ${JWT_SECRET:-local-compose-jwt-secret-0123456789abcdef}
+      # Local containers never run the nightly production backup job.
+      BACKUP_ENABLED: "false"
       APP_BASE_URL: http://localhost:8080
     ports:
       - "8080:8080"

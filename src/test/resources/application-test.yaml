@@ -27,6 +27,10 @@ app:
   einvoice:
     # CI never calls the government portal.
     live-calls: false
+  jwt:
+    # Fixed test-only secret (overrides application.yml's strict ${JWT_SECRET}).
+    # Never a real credential.
+    secret: test-only-jwt-secret-0123456789abcdef
   mail:
     # Blank on purpose: registration now mails a verification code, and the
     # tests register constantly. EmailService treats a missing key as

@@ -81,6 +81,11 @@ echo ""
 export DB_URL=jdbc:postgresql://localhost:5432/inside_invoice
 export DB_USERNAME=insideinvoice
 export DB_PASSWORD=invoiceinside
+# Throwaway local JWT key (>= 32 chars) so application.yml's strict
+# ${JWT_SECRET} placeholder resolves without real credentials.
+export JWT_SECRET="${JWT_SECRET:-dev-only-jwt-secret-0123456789abcdef}"
+# Local dev never runs the nightly production backup job.
+export BACKUP_ENABLED=false
 export SPRING_PROFILES_ACTIVE=dev
 
 # Colors for terminal output

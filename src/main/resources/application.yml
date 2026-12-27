@@ -9,10 +9,13 @@ spring:
     date-format: yyyy-MM-dd
     time-zone: UTC
   datasource:
-    # Local runs read these from the environment (start-local.sh exports them).
-    # In prod, application-prod.yaml supplies the datasource outright.
+    # NEVER hardcoded — every environment supplies these from its own place:
+    #   dev   -> start-local.sh exports them
+    #   test  -> application-test.yaml + DynamicPropertySource pin localhost
+    #   prod  -> Railway service variables (fed by set-railway-secrets.py)
     url: ${DB_URL}
     username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: 10
@@ -67,11 +70,16 @@ backup:
   enabled: true
   retention-days: 90
   timeout-minutes: 30
+  # Credentials come from the environment (Railway service variables in prod,
+  # fed by set-railway-secrets.py). Empty = the backup job refuses to run.
   google-drive:
-    root-folder-id: 11Gr5nyaK7VZBJxSwxOmQrkRZPt0sSYyt
-    client-id: 1084673576585-ah2ms2300big3uk4smjmgikav29lbjs9.apps.googleusercontent.com
-    client-secret: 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
-    refresh-token: 1//0g8UpdnP4HBVYCgYIARAAGBASNwF-L9IrJ2PwNDNrROswu-1AdxpcUr5PVyhxp0p8-FoL9RPExx8G61Mw8B7g5xmgTAQOexJRyjE
+    root-folder-id: ${GOOGLE_DRIVE_ROOT_FOLDER_ID:}
+    client-id: ${GOOGLE_DRIVE_CLIENT_ID:}
+    client-secret: ${GOOGLE_DRIVE_CLIENT_SECRET:}
+    refresh-token: ${GOOGLE_DRIVE_REFRESH_TOKEN:}
+  encryption:
+    # 64 hex chars (AES-256). Encrypts every pg_dump before it reaches Drive.
+    key: ${BACKUP_ENCRYPTION_KEY:}
 app:
   # Canonical frontend origin — fallback for share links built by the server
   # (public invoice emails). The frontend passes its own origin when it can.
@@ -83,13 +91,15 @@ app:
     # directly with the credentials stored in Settings.
     live-calls: true
   # NOTE: keys live under app.mail.* — EmailService reads ${app.mail.*}.
-  # The resend-api-key value is base64-encoded (decoded before use).
+  # Accepts a raw Resend key (re_...) or its base64 form; empty = emails skip.
   mail:
-    resend-api-key: cmVfUGVzVjlxUU1fRFNVNGhzbldFaFltcTVEZEZHb2FjOHVh
+    resend-api-key: ${RESEND_API_KEY:}
     from: noreply@insideinvoice.com
     contact-email: insideinvoice87@gmail.com
   jwt:
-    secret: NGE2ZjY4NmU0NDZmNjU1MzY1NjM3MjY1NzQ1NjY1NzI3OTU2NjU3Mjc5NTM2NTYzNzI2NTc0NGI2NTc5NDY2ZjcyNGE1NzU0NTM2OTY3NmU2OTZlNjc0MTZlNjQ0NTZlNjM3Mjc5NzA3NDY5NmY2ZQ==
+    # STRICT on purpose: the app refuses to boot in prod without it.
+    # Minimum 32 chars (jjwt HMAC-SHA requirement).
+    secret: ${JWT_SECRET}
     # Normal session: 6h. "Remember me": 7 days. Logout happens when the token's
     # own exp passes — not when the browser closes.
     expiration-ms: 21600000

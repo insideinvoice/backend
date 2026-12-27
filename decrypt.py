@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
-"""Decrypt an Inside Invoice backup file"""
+"""Decrypt an Inside Invoice backup file
+
+The encryption key is NEVER stored in this file. Export it first:
+    export BACKUP_ENCRYPTION_KEY='<64-hex key used by the backup service>'
+"""
+import os
 import sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-ENCRYPTION_KEY = "475cdadfe93e31872f0deddfa46d5b2cd7a04c2600e6c3d6663230f23be0f6b6"
+ENCRYPTION_KEY = os.environ.get("BACKUP_ENCRYPTION_KEY", "").strip()
+
+if not ENCRYPTION_KEY:
+    sys.exit(
+        "BACKUP_ENCRYPTION_KEY is not set.\n"
+        "Export it before running:\n"
+        "  export BACKUP_ENCRYPTION_KEY='<64-hex backup encryption key>'"
+    )
+if len(ENCRYPTION_KEY) != 64 or any(c not in "0123456789abcdefABCDEF" for c in ENCRYPTION_KEY):
+    sys.exit("BACKUP_ENCRYPTION_KEY must be exactly 64 hexadecimal characters (32 bytes).")
 
 def decrypt(encrypted_file, output_file):
     key = bytes.fromhex(ENCRYPTION_KEY)
