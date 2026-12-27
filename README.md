@@ -139,13 +139,24 @@ GOOGLE_DRIVE_REFRESH_TOKEN
 BACKUP_ENCRYPTION_KEY           # 64 hex chars: openssl rand -hex 32
 ```
 
-**To feed or change them:** edit `railway-creds.env` (copy it once from
-`railway-creds.env.example`), then run:
+**To deploy / feed / rotate them:** run the standalone script (stdlib-only,
+no installs):
 
 ```bash
-python3 set-railway-secrets.py            # asks for token, picks project, sets + restarts
-python3 set-railway-secrets.py --dry-run  # validate and show the plan only
+python3 set-railway-secrets.py            # full interactive run
+python3 set-railway-secrets.py --dry-run  # validate + show the plan, change nothing
 ```
+
+It walks you through: **Railway sign-in** (email + API token, verified against
+the API) → **GitHub repo** (default `insideinvoice/backend`) → optional
+**per-key credential rotation** (shows each current value; Enter keeps it,
+typing replaces it — saved back to `railway-creds.env`) → finds or creates the
+Railway service for that repo → sets all variables → **deploys automatically**
+→ **generates a public domain** if missing → **health-checks**
+`/api/heartbeat` until the app answers `200 {"status":"UP"}`.
+
+Copy `railway-creds.env.example` → `railway-creds.env` once, fill it with your
+rotated credentials; edit that file whenever a credential changes and re-run.
 
 ### Backup
 

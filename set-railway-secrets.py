@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
 """
-set-railway-secrets.py — feed Inside Invoice credentials to Railway and restart.
+set-railway-secrets.py — sign in to Railway, feed Inside Invoice credentials,
+deploy the backend, generate its domain and verify the app is healthy.
 
 Standalone. Python 3 stdlib only (no pip installs). Flow:
 
-  1. Reads credentials from railway-creds.env  (the file YOU edit to change creds)
-  2. Asks for your Railway API token           (hidden input, or RAILWAY_TOKEN env)
-  3. Lists your projects -> asks which one this app is deployed to
-  4. Picks the service + environment           (auto if there is only one)
-  5. Upserts EVERY variable onto that service instance
-  6. Triggers a deployment and polls until it is live
+  1. Sign in        — asks for your Railway email + API token, hits the API to
+                      verify the token works (cross-checks the email when the
+                      token type allows it) and only then proceeds.
+  2. GitHub repo    — asks which project to deploy; default is
+                      https://github.com/insideinvoice/backend.git
+  3. Rotate?        — optionally walks EVERY credential, shows the current
+                      value, Enter keeps it / typing replaces it; the updated
+                      values are saved back to railway-creds.env.
+  4. Target         — finds the Railway service already connected to that repo,
+                      or creates a new project + service for it.
+  5. Variables      — upserts all credentials onto the service.
+  6. Deploy         — triggers a deployment and polls until it is live.
+  7. Domain         — generates a public domain if the service has none.
+  8. Health check   — hits https://<domain>/api/heartbeat until the app
+                      answers 200 {"status":"UP"}.
 
 Usage:
-  python3 set-railway-secrets.py                 # normal run
+  python3 set-railway-secrets.py                 # full interactive run
   python3 set-railway-secrets.py --dry-run       # show the plan, change nothing
-  python3 set-railway-secrets.py --no-deploy     # set variables, don't restart
-  python3 set-railway-secrets.py --yes           # skip the confirmation prompt
+  python3 set-railway-secrets.py --no-deploy     # set variables only
+  python3 set-railway-secrets.py --yes           # skip confirmations
   python3 set-railway-secrets.py --file PATH     # use a different creds file
+  RAILWAY_TOKEN=... python3 set-railway-secrets.py   # skip sign-in prompts
 
 Exit codes: 0 = success, 1 = Railway/API failure, 2 = config/validation error.
 """
@@ -35,6 +46,10 @@ import urllib.request
 API_URL = "https://backboard.railway.com/graphql/v2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CREDS_FILE = os.path.join(HERE, "railway-creds.env")
+DEFAULT_REPO_URL = "https://github.com/insideinvoice/backend.git"
+APP_PORT = 8080  # Dockerfile EXPOSEs 8080; Spring default
+HEALTH_PATH = "/api/heartbeat"  # HealthController -> 200 {"status":"UP"}
+USER_AGENT = "inside-invoice-deploy/2.0"
 
 
 def _build_ssl_context():
@@ -85,6 +100,7 @@ REQUIRED_KEYS = [
 
 PLACEHOLDER_RE = re.compile(r"change[-_]?me|your[-_]|placeholder|xxxxx|<.*>|\.\.\.$", re.I)
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 TERMINAL_OK = {"SUCCESS"}
 TERMINAL_WARN = {"SUPERSEDED", "REMOVED"}
@@ -131,8 +147,12 @@ class RailwayClient:
     def __init__(self, token):
         self.token = token
 
-    def gql(self, query, variables=None, retries=2):
-        """Execute a GraphQL query. Returns the parsed JSON body."""
+    def gql(self, query, variables=None, retries=2, fatal=True):
+        """Execute a GraphQL query. Returns the parsed JSON body.
+
+        fatal=False -> return None instead of exiting (used by probes that
+        are EXPECTED to fail, e.g. `me` on a workspace token).
+        """
         payload = json.dumps({"query": query, "variables": variables or {}}).encode()
         last_err = None
         for attempt in range(retries + 1):
@@ -142,7 +162,7 @@ class RailwayClient:
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {self.token}",
-                    "User-Agent": "inside-invoice-set-secrets/1.0",
+                    "User-Agent": USER_AGENT,
                 },
                 method="POST",
             )
@@ -157,8 +177,10 @@ class RailwayClient:
                     last_err = "rate limited"
                     continue
                 if e.code in (401, 403):
-                    die("Railway rejected the token (HTTP "
-                        f"{e.code}). Check it at https://railway.com/account/tokens", 1)
+                    if fatal:
+                        die("Railway rejected the token (HTTP "
+                            f"{e.code}). Check it at https://railway.com/account/tokens", 1)
+                    return None
                 last_err = f"HTTP {e.code}"
                 time.sleep(2)
                 continue
@@ -173,34 +195,46 @@ class RailwayClient:
                     err.get("message", "unknown error") for err in body["errors"]
                 )
                 if "Not Authorized" in msgs or "Unauthorized" in msgs:
-                    die("Railway says the token is not authorized for this query. "
-                        "Use an account or workspace token from "
-                        "https://railway.com/account/tokens", 1)
+                    if fatal:
+                        die("Railway says the token is not authorized for this query. "
+                            "Use an account or workspace token from "
+                            "https://railway.com/account/tokens", 1)
+                    return None
                 last_err = msgs
                 # Validation errors won't fix themselves — don't retry.
                 if any(err.get("extensions", {}).get("code") ==
                        "GRAPHQL_VALIDATION_FAILED" for err in body["errors"]):
-                    die(f"Railway API rejected the query: {msgs}", 1)
+                    if fatal:
+                        die(f"Railway API rejected the query: {msgs}", 1)
+                    return None
                 time.sleep(2)
                 continue
             return body
-        die(f"Railway API request failed: {last_err}", 1)
+        if fatal:
+            die(f"Railway API request failed: {last_err}", 1)
+        return None
 
-    # -- queries ------------------------------------------------------------ #
+    # -- auth probes --------------------------------------------------------- #
 
     def probe_token(self):
-        """Validate the token. Returns workspace list (may be empty)."""
-        body = self.gql("query { apiToken { workspaces { id name } } }")
+        """Validate the token. Returns the workspace list, or None if rejected."""
+        body = self.gql(
+            "query { apiToken { workspaces { id name } } }",
+            retries=1, fatal=False,
+        )
+        if body is None:
+            return None
         data = (body.get("data") or {}).get("apiToken") or {}
         return data.get("workspaces") or []
 
-    def list_projects(self):
-        body = self.gql(
-            "query { projects(first: 100, includeDeleted: false) "
-            "{ edges { node { id name } } } }"
-        )
-        edges = ((body.get("data") or {}).get("projects") or {}).get("edges") or []
-        return [e["node"] for e in edges if e.get("node")]
+    def me_email(self):
+        """Account tokens expose `me { email }`; workspace tokens do not."""
+        body = self.gql("query { me { email } }", retries=0, fatal=False)
+        if body is None:
+            return None
+        return ((body.get("data") or {}).get("me") or {}).get("email")
+
+    # -- reads --------------------------------------------------------------- #
 
     def project_details(self, project_id):
         body = self.gql(
@@ -222,10 +256,131 @@ class RailwayClient:
         envs = [e["node"] for e in (project.get("environments") or {}).get("edges") or []]
         return project, services, envs
 
-    # -- mutations ---------------------------------------------------------- #
+    def service_instance(self, service_id, environment_id, fatal=True):
+        body = self.gql(
+            """
+            query ($serviceId: String!, $environmentId: String!) {
+              serviceInstance(serviceId: $serviceId, environmentId: $environmentId) {
+                id environmentId
+                source { repo image }
+                latestDeployment { id status }
+                domains { serviceDomains { domain } customDomains { domain } }
+              }
+            }
+            """,
+            {"serviceId": service_id, "environmentId": environment_id},
+            fatal=fatal,
+        )
+        if body is None:
+            return None
+        return (body.get("data") or {}).get("serviceInstance")
+
+    def find_repo_matches(self, repo):
+        """Scan every project/service/environment for source.repo == repo."""
+        body = self.gql(
+            """
+            query {
+              projects(first: 100, includeDeleted: false) {
+                edges { node {
+                  id name
+                  environments { edges { node { id name } } }
+                  services { edges { node { id name } } }
+                } }
+              }
+            }
+            """
+        )
+        projects = [e["node"] for e in
+                    ((body.get("data") or {}).get("projects") or {}).get("edges") or []]
+        matches = []
+        for p in projects:
+            envs = [e["node"] for e in (p.get("environments") or {}).get("edges") or []]
+            services = [e["node"] for e in (p.get("services") or {}).get("edges") or []]
+            for s in services:
+                for env in envs:
+                    inst = self.service_instance(s["id"], env["id"], fatal=False)
+                    if not inst:
+                        continue
+                    src = ((inst.get("source") or {}).get("repo") or "")
+                    if _norm_repo(src) == repo:
+                        matches.append({
+                            "name": f"{p['name']} / {s['name']} / {env['name']}",
+                            "project": {"id": p["id"], "name": p["name"]},
+                            "service": {"id": s["id"], "name": s["name"]},
+                            "env": {"id": env["id"], "name": env["name"]},
+                            "instance": inst,
+                        })
+        return matches
+
+    # -- mutations ----------------------------------------------------------- #
+
+    def create_project(self, name, workspace_id=None):
+        input_obj = {"name": name, "defaultEnvironmentName": "production"}
+        if workspace_id:
+            input_obj["workspaceId"] = workspace_id
+        body = self.gql(
+            "mutation ($input: ProjectCreateInput!) { "
+            "projectCreate(input: $input) { id name } }",
+            {"input": input_obj},
+        )
+        project = (body.get("data") or {}).get("projectCreate")
+        if not project:
+            die("Railway did not return the created project.", 1)
+        return project
+
+    def create_service(self, project_id, name, environment_id, repo, variables=None):
+        """Create a service from a GitHub repo. Tries with variables first (so
+        the FIRST deployment already boots with credentials), falls back to
+        creating without them (the upsert step right after covers it)."""
+        input_obj = {
+            "projectId": project_id,
+            "name": name,
+            "environmentId": environment_id,
+            "source": {"repo": repo},
+        }
+        if variables:
+            input_obj["variables"] = variables
+        body = self.gql(
+            "mutation ($input: ServiceCreateInput!) { "
+            "serviceCreate(input: $input) { id name projectId } }",
+            {"input": input_obj},
+            fatal=False,
+        )
+        service = ((body or {}).get("data") or {}).get("serviceCreate") if body else None
+        if service:
+            return service, True
+        # Fallback: no variables at create time (upserts apply them next).
+        input_obj.pop("variables", None)
+        body = self.gql(
+            "mutation ($input: ServiceCreateInput!) { "
+            "serviceCreate(input: $input) { id name projectId } }",
+            {"input": input_obj},
+        )
+        service = (body.get("data") or {}).get("serviceCreate")
+        if not service:
+            die("Railway did not return the created service. If this is a new "
+                "repo, make sure the Railway GitHub app is installed on it "
+                "(https://railway.com/account/tokens / GitHub settings).", 1)
+        return service, False
+
+    def create_domain(self, environment_id, service_id):
+        body = self.gql(
+            "mutation ($input: ServiceDomainCreateInput!) { "
+            "serviceDomainCreate(input: $input) { id domain } }",
+            {"input": {
+                "environmentId": environment_id,
+                "serviceId": service_id,
+                "targetPort": APP_PORT,
+            }},
+        )
+        dom = (body.get("data") or {}).get("serviceDomainCreate")
+        if not dom or not dom.get("domain"):
+            die("Railway did not return a domain. Check Settings → Networking "
+                "in the dashboard.", 1)
+        return dom["domain"]
 
     def set_variable(self, project_id, service_id, env_id, name, value):
-        """Upsert one variable. skipDeploys=true so N vars = 0 deploys."""
+        """Upsert one variable. skipDeploys=true so N vars = 0 extra deploys."""
         body = self.gql(
             """
             mutation ($input: VariableUpsertInput!) {
@@ -296,6 +451,14 @@ class RailwayClient:
 # Creds file
 # --------------------------------------------------------------------------- #
 
+def _norm_repo(repo):
+    """Normalize a repo reference to lowercase 'owner/name'."""
+    repo = (repo or "").strip().lower().rstrip("/")
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    return repo
+
+
 def load_creds_file(path):
     if not os.path.isfile(path):
         example = path + ".example" if not path.endswith(".env") else DEFAULT_CREDS_FILE + ".example"
@@ -327,7 +490,8 @@ def load_creds_file(path):
     return values
 
 
-def validate_creds(values, path):
+def collect_creds_issues(values):
+    """Return a list of validation problems (empty = all good)."""
     errors = []
     for key in REQUIRED_KEYS:
         val = values.get(key, "")
@@ -354,22 +518,99 @@ def validate_creds(values, path):
             "BACKUP_ENCRYPTION_KEY must be exactly 64 hex chars "
             "(generate: openssl rand -hex 32)"
         )
+    return errors
 
+
+def _print_creds_issues(errors, path):
+    print(f"\n{_c('31', 'Creds file has problems')} ({os.path.basename(path)}):")
+    for e in errors:
+        print(f"  {_c('31', 'x')} {e}")
+
+
+def validate_creds(values, path):
+    errors = collect_creds_issues(values)
     resend = values.get("RESEND_API_KEY", "")
     if resend and not PLACEHOLDER_RE.search(resend) and not resend.startswith("re_"):
         warn("RESEND_API_KEY does not start with 're_' — the app also accepts "
              "its base64 form, continuing anyway.")
-
     if errors:
-        print(f"\n{_c('31', 'Creds file has problems')} ({os.path.basename(path)}):")
-        for e in errors:
-            print(f"  {_c('31', 'x')} {e}")
+        _print_creds_issues(errors, path)
         sys.exit(2)
+
+
+def write_creds_file(path, values):
+    """Rewrite KEY=VALUE lines in place, preserving comments and ordering."""
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = fh.readlines()
+    written = set()
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        key = None
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k.startswith("export "):
+                k = k[7:].strip()
+            if k in values:
+                key = k
+        if key:
+            out.append(f"{key}={values[key]}\n")
+            written.add(key)
+        else:
+            out.append(line)
+    for k in REQUIRED_KEYS:
+        if k not in written and k in values:
+            out.append(f"{k}={values[k]}\n")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(out)
+    os.replace(tmp, path)
+
+
+def rotate_creds(values, path):
+    """Walk every credential: show current, Enter keeps, typing replaces."""
+    step("Rotate credentials")
+    print("  The current value is shown for each key.")
+    print("  Press Enter to keep it, or type a replacement then Enter.")
+    updated = dict(values)
+    for key in REQUIRED_KEYS:
+        current = values.get(key, "")
+        print(f"\n  {key}")
+        print(f"    current: {current}")
+        try:
+            new = input("    new    : ").strip()
+        except EOFError:
+            new = ""
+        if new:
+            updated[key] = new
+            print("    -> updated")
+        else:
+            print("    -> kept")
+    write_creds_file(path, updated)
+    ok(f"Saved to {os.path.basename(path)}")
+    errors = collect_creds_issues(updated)
+    if errors:
+        _print_creds_issues(errors, path)
+        die("The new values were saved to the file but are invalid — fix them "
+            "there (or re-run and rotate again) before deploying.", 2)
+    return updated
 
 
 # --------------------------------------------------------------------------- #
 # Prompts
 # --------------------------------------------------------------------------- #
+
+def ask_email():
+    for _ in range(3):
+        try:
+            email = input("  Railway account email: ").strip()
+        except EOFError:
+            die("No email given.", 2)
+        if EMAIL_RE.match(email):
+            return email
+        warn("That doesn't look like an email address.")
+    die("No valid email given.", 2)
+
 
 def ask_token():
     env_token = os.environ.get("RAILWAY_TOKEN", "").strip()
@@ -380,11 +621,74 @@ def ask_token():
         try:
             token = getpass.getpass("  Railway API token (hidden): ").strip()
         except (getpass.GetPassWarning, EOFError):
-            token = input("  Railway API token: ").strip()
+            try:
+                token = input("  Railway API token: ").strip()
+            except EOFError:
+                token = ""
         if token:
             return token
         warn("Token cannot be empty.")
     die("No Railway token given.")
+
+
+def authenticate(email):
+    """Ask for the token until Railway accepts it. Returns (client, workspaces)."""
+    for _ in range(3):
+        token = ask_token()
+        client = RailwayClient(token)
+        workspaces = client.probe_token()
+        if workspaces is None:
+            # Maybe it's an account token that rejects `apiToken` — try `me`.
+            owner = client.me_email()
+            if owner is None:
+                warn("Railway rejected that token — try again.")
+                continue
+            workspaces = []
+        owner = client.me_email()
+        if owner:
+            if email and owner.lower() != email.lower():
+                warn(f"This token actually belongs to {owner}, not {email}.")
+                if not confirm("Continue with this token anyway?", default_yes=True):
+                    die("Aborted by user.", 2)
+            else:
+                ok(f"Signed in as {owner}")
+        elif email:
+            info("Email can't be verified for this token type "
+                 "(workspace/project token) — accepted.")
+        if workspaces:
+            ok(f"Workspace: {', '.join(w['name'] for w in workspaces)}")
+        else:
+            warn("Token is valid but reports no workspaces.")
+        return client, workspaces
+    die("Railway kept rejecting the token.", 1)
+
+
+def ask_repo():
+    for _ in range(3):
+        try:
+            raw = input(f"  GitHub repo URL [{DEFAULT_REPO_URL}]: ").strip()
+        except EOFError:
+            raw = ""
+        if not raw:
+            raw = DEFAULT_REPO_URL
+        repo = _norm_repo(parse_repo(raw))
+        if repo and "/" in repo:
+            ok(f"Repo: {repo}")
+            return repo
+        warn("Couldn't parse a GitHub repo — expected https://github.com/owner/repo")
+    die("No repo given.", 2)
+
+
+def parse_repo(url):
+    """Accepts https://github.com/o/r(.git), git@github.com:o/r, or o/r."""
+    url = (url or "").strip()
+    m = re.match(r"git@github\.com[:/](?P<repo>[^/\s]+/[^/\s]+)", url)
+    if m:
+        return m.group("repo")
+    m = re.match(r"(?:https?://(?:www\.)?github\.com/)?(?P<repo>[^/\s]+/[^/\s]+)", url)
+    if m:
+        return m.group("repo")
+    return None
 
 
 def ask_choice(items, label, name_key="name"):
@@ -409,16 +713,19 @@ def ask_choice(items, label, name_key="name"):
         warn("Pick a valid number or exact name from the list.")
 
 
-def confirm(question):
+def confirm(question, default_yes=False):
+    hint = "Y/n" if default_yes else "y/N"
     try:
-        ans = input(f"\n  {question} [y/N]: ").strip().lower()
+        ans = input(f"\n  {question} [{hint}]: ").strip().lower()
     except EOFError:
-        return False
+        return default_yes
+    if not ans:
+        return default_yes
     return ans in ("y", "yes")
 
 
 # --------------------------------------------------------------------------- #
-# Deploy polling
+# Deploy polling + health check
 # --------------------------------------------------------------------------- #
 
 def wait_for_deploy(client, dep_id, timeout_s=600):
@@ -447,92 +754,164 @@ def wait_for_deploy(client, dep_id, timeout_s=600):
         time.sleep(5)
 
 
+def check_health(domain, timeout_s=300):
+    """Hit /api/heartbeat until the app answers 200. Returns (ok, detail)."""
+    if not domain.startswith("http"):
+        domain = "https://" + domain
+    url = f"{domain}{HEALTH_PATH}"
+    print(f"\n  Health check: GET {url}")
+    started = time.time()
+    last_beat, detail = 0.0, "connecting..."
+    while True:
+        elapsed = int(time.time() - started)
+        if elapsed > timeout_s:
+            return False, detail
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": USER_AGENT}, method="GET"
+            )
+            with urllib.request.urlopen(req, timeout=15, context=SSL_CONTEXT) as resp:
+                body = resp.read().decode(errors="replace")[:200]
+                if resp.status == 200:
+                    print(f"    [{elapsed:>4}s] {_c('1;32', '200 OK')}  {body}")
+                    return True, body
+                detail = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as e:
+            detail = f"HTTP {e.code}"  # 404/502 while the edge/app is not ready
+        except Exception as e:  # noqa: BLE001 — connection resets are expected
+            detail = str(e)[:120]
+        if elapsed - last_beat >= 15:
+            print(f"    [{elapsed:>4}s] waiting for the app... ({detail})")
+            last_beat = elapsed
+        time.sleep(5)
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Feed credentials from railway-creds.env to the Railway "
-                    "service and restart it."
+        description="Sign in to Railway, feed credentials from railway-creds.env, "
+                    "deploy the backend, generate its domain and health-check it."
     )
     parser.add_argument("--file", default=DEFAULT_CREDS_FILE,
                         help="path to creds file (default: railway-creds.env next to this script)")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate + show the plan, change nothing")
     parser.add_argument("--yes", action="store_true",
-                        help="skip the confirmation prompt")
+                        help="skip confirmation prompts (and the rotation question)")
     parser.add_argument("--no-deploy", action="store_true",
-                        help="set variables but do not trigger a deployment")
+                        help="set variables only — no deploy/domain/health "
+                             "(a brand-new service still starts its first build)")
     args = parser.parse_args()
 
-    print(_c("1;35", "Inside Invoice → Railway credential feeder"))
+    print(_c("1;35", "Inside Invoice → Railway deployer"))
     if CA_SOURCE:
         info(f"TLS CA bundle: {CA_SOURCE}")
     else:
         warn("No CA bundle found — using Python defaults. If you see "
              "'CERTIFICATE_VERIFY_FAILED', run: pip3 install certifi")
 
-    # 1) Creds file -------------------------------------------------------- #
+    # 1) Sign in ------------------------------------------------------------- #
+    step("Railway sign-in")
+    email = None
+    if not os.environ.get("RAILWAY_TOKEN", "").strip():
+        email = ask_email()
+    client, workspaces = authenticate(email)
+
+    # 2) GitHub repo ---------------------------------------------------------- #
+    step("Which GitHub project should be deployed?")
+    repo = ask_repo()
+
+    # 3) Credentials: load + optional rotation -------------------------------- #
     step("Reading credentials file")
     values = load_creds_file(args.file)
-    validate_creds(values, args.file)
-    ok(f"{os.path.basename(args.file)} — all {len(REQUIRED_KEYS)} required "
-       f"variables present (values never printed)")
+    issues = collect_creds_issues(values)
 
-    # 2) Token ------------------------------------------------------------- #
-    step("Railway API token")
-    token = ask_token()
-    client = RailwayClient(token)
-    workspaces = client.probe_token()
-    if workspaces:
-        ok(f"Token valid — workspace: {', '.join(w['name'] for w in workspaces)}")
+    rotate = False
+    if args.dry_run:
+        if issues:
+            _print_creds_issues(issues, args.file)
+            sys.exit(2)
+        ok(f"{os.path.basename(args.file)} — all {len(REQUIRED_KEYS)} required "
+           f"variables present (values never printed)")
+        info("Dry run: skipping the rotation prompt.")
     else:
-        ok("Token valid")
+        if issues:
+            warn(f"{len(issues)} problem(s) in {os.path.basename(args.file)}:")
+            for e in issues:
+                print(f"      {_c('31', 'x')} {e}")
+            info("Answer Yes below to fix them interactively, key by key.")
+        if args.yes:
+            info("--yes: skipping the rotation prompt.")
+        else:
+            rotate = confirm("Rotate any credentials now?")
+        if rotate:
+            values = rotate_creds(values, args.file)
+        else:
+            validate_creds(values, args.file)
+        ok(f"{os.path.basename(args.file)} — {len(REQUIRED_KEYS)} variables ready "
+           f"(values never printed)")
 
-    # 3) Project ----------------------------------------------------------- #
-    step("Which project is this app deployed to?")
-    projects = client.list_projects()
-    if not projects:
-        die("This token can see no projects. Use an account/workspace token "
-            "that has access to the project.", 1)
-    project = ask_choice(projects, "project")
-    ok(f"Project: {project['name']}")
+    # 4) Find or plan the Railway target -------------------------------------- #
+    step("Looking for an existing Railway service for this repo")
+    matches = client.find_repo_matches(repo)
+    target, is_new = None, False
+    project_name = repo.split("/")[-1]
 
-    # 4) Service + environment --------------------------------------------- #
-    step("Service and environment")
-    proj, services, envs = client.project_details(project["id"])
-    if not services:
-        die(f"Project '{project['name']}' has no services.", 1)
-    if not envs:
-        die(f"Project '{project['name']}' has no environments.", 1)
-
-    if len(services) == 1:
-        service = services[0]
-        info(f"Service (only one): {service['name']}")
+    if matches:
+        if args.dry_run:
+            target = matches[0]
+            info(f"Found: {target['name']}")
+        elif len(matches) == 1:
+            m = matches[0]
+            info(f"Found: {m['name']}")
+            if args.yes or confirm("Deploy to this existing service?", default_yes=True):
+                target = m
+        else:
+            info(f"Found {len(matches)} services built from this repo.")
+            target = ask_choice(matches, "service")
     else:
-        service = ask_choice(services, "service")
+        info("No Railway service is connected to this repo yet.")
 
-    if len(envs) == 1:
-        env = envs[0]
-        info(f"Environment (only one): {env['name']}")
-    else:
-        env = ask_choice(envs, "environment")
-    ok(f"Target: {project['name']} / {service['name']} / {env['name']}")
+    if not target:
+        step("Creating a new Railway project + service")
+        ws = None
+        if len(workspaces) > 1:
+            ws = ask_choice(workspaces, "workspace")
+        elif workspaces:
+            ws = workspaces[0]
+            info(f"Workspace: {ws['name']}")
+        try:
+            raw_name = input(f"  Project name [{project_name}]: ").strip()
+        except EOFError:
+            raw_name = ""
+        project_name = raw_name or project_name
+        if args.dry_run:
+            info(f"Would create project '{project_name}' with a service "
+                 f"'{project_name}' from {repo}")
+            target = {
+                "name": f"{project_name} / {project_name} / production (NEW)",
+                "project": {"id": None, "name": project_name},
+                "service": {"id": None, "name": project_name},
+                "env": {"id": None, "name": "production"},
+            }
 
-    # 5) Plan + confirm ----------------------------------------------------- #
+    # 5) Plan ----------------------------------------------------------------- #
     step("Plan")
-    print(f"  Project     : {project['name']}")
-    print(f"  Service     : {service['name']}")
-    print(f"  Environment : {env['name']}")
-    print(f"  Variables   : {len(REQUIRED_KEYS)} to upsert")
+    print(f"  Repo       : {repo}")
+    print(f"  Target     : {target['name']}")
+    print(f"  Variables  : {len(REQUIRED_KEYS)} to upsert")
     for k in REQUIRED_KEYS:
         v = values.get(k, "")
         print(f"    - {k:<30} ({len(v)} chars)")
-    action = "DRY RUN — nothing will be changed" if args.dry_run else (
-        "set variables only (--no-deploy)" if args.no_deploy
-        else "set variables, then deploy (restart)")
-    print(f"  Action      : {action}")
+    actions = ["set variables"]
+    if args.no_deploy:
+        actions.append("STOP before deploy (--no-deploy)")
+    else:
+        actions += ["deploy", "generate domain (if missing)", "health check"]
+    print(f"  Action     : {' -> '.join(actions)}")
 
     if args.dry_run:
         print(f"\n{_c('32', 'Dry run complete — no changes made.')}")
@@ -541,17 +920,43 @@ def main():
     if not args.yes and not confirm("Proceed?"):
         die("Aborted by user.", 2)
 
-    # 6) Upsert variables ---------------------------------------------------- #
+    # 6) Create target if needed ---------------------------------------------- #
+    if target["project"]["id"] is None:
+        step("Creating the project")
+        project = client.create_project(project_name, (ws or {}).get("id"))
+        ok(f"Project created: {project['name']} ({project['id']})")
+        _, services, envs = client.project_details(project["id"])
+        if not envs:
+            die("New project has no environment — check the Railway dashboard.", 1)
+        env = envs[0]
+        step("Creating the service from the repo")
+        service, vars_at_create = client.create_service(
+            project["id"], project_name, env["id"], repo,
+            {k: values[k] for k in REQUIRED_KEYS},
+        )
+        ok(f"Service created: {service['name']} ({service['id']})"
+           + ("" if vars_at_create else " — variables will be set next"))
+        target = {
+            "name": f"{project['name']} / {service['name']} / {env['name']}",
+            "project": {"id": project["id"], "name": project["name"]},
+            "service": {"id": service["id"], "name": service["name"]},
+            "env": {"id": env["id"], "name": env["name"]},
+        }
+        is_new = True
+
+    proj_id = target["project"]["id"]
+    svc_id = target["service"]["id"]
+    env_id = target["env"]["id"]
+
+    # 7) Upsert variables ------------------------------------------------------ #
     step("Setting variables on the service")
     failures = []
     for key in REQUIRED_KEYS:
         try:
-            success = client.set_variable(
-                project["id"], service["id"], env["id"], key, values[key]
-            )
-        except SystemExit as e:
+            success = client.set_variable(proj_id, svc_id, env_id, key, values[key])
+        except SystemExit:
             failures.append(key)
-            warn(f"{key}: aborted ({e})")
+            warn(f"{key}: aborted")
             break
         if success:
             ok(f"{key}")
@@ -562,7 +967,7 @@ def main():
 
     if failures:
         die(
-            "NOT restarting — these variables were not applied: "
+            "NOT deploying — these variables were not applied: "
             + ", ".join(failures)
             + "\n  Fix the file/token permissions and re-run. The service keeps "
               "its previous variables.",
@@ -572,29 +977,75 @@ def main():
 
     if args.no_deploy:
         print(f"\n{_c('32', 'Done — variables set, deployment skipped (--no-deploy).')}")
-        print("  Restart the service from the Railway dashboard when ready.")
+        print("  Run without --no-deploy to deploy, generate the domain and "
+              "health-check the app.")
         return 0
 
-    # 7) Deploy + poll -------------------------------------------------------- #
-    step("Restarting the service")
-    dep_id = client.trigger_deploy(service["id"], env["id"])
-    if not dep_id:
-        warn("Could not determine a deployment id — check the Railway dashboard.")
+    # 8) Deploy ---------------------------------------------------------------- #
+    step("Deploying")
+    dep_id, status = None, None
+    if is_new:
+        inst = client.service_instance(svc_id, env_id)
+        latest = (inst or {}).get("latestDeployment")
+        latest_status = (latest or {}).get("status", "").upper()
+        if latest and latest_status == "SUCCESS" and vars_at_create:
+            dep_id, status = latest["id"], "SUCCESS"
+            ok("First deployment is already live (variables were set at creation).")
+        elif latest and latest_status in IN_PROGRESS and latest_status != "":
+            dep_id = latest["id"]
+            info(f"First deployment {dep_id[:8]} is {latest_status} — waiting...")
+            status = wait_for_deploy(client, dep_id)
+            if status not in TERMINAL_OK:
+                info("Triggering a fresh deployment with the variables applied...")
+                dep_id = client.trigger_deploy(svc_id, env_id)
+                status = wait_for_deploy(client, dep_id) if dep_id else None
+        else:
+            dep_id = client.trigger_deploy(svc_id, env_id)
+            status = wait_for_deploy(client, dep_id) if dep_id else None
+    else:
+        dep_id = client.trigger_deploy(svc_id, env_id)
+        status = wait_for_deploy(client, dep_id) if dep_id else None
+
+    if status in TERMINAL_BAD or status is None:
+        print(f"\n{_c('31', 'FAILED')} — deployment "
+              f"{dep_id or '(unknown)'} ended as {status or 'unknown'}.")
+        print("  Variables ARE set; open the Railway dashboard → deployment logs.")
         return 1
-    status = wait_for_deploy(client, dep_id)
-    if status in TERMINAL_OK:
-        print(f"\n{_c('1;32', 'SUCCESS')} — deployment {dep_id} is live. "
-              "All credentials are now active.")
-        return 0
     if status in TERMINAL_WARN:
-        print(f"\n{_c('33', status)} — deployment {dep_id} was {status.lower()} "
-              "(a newer deployment may have taken over). Variables are set.")
-        return 0
-    print(f"\n{_c('31', 'FAILED')} — deployment {dep_id} ended as "
-          f"{status or 'unknown'}.")
-    print("  Variables ARE set; the build likely failed. Open the Railway "
-          "dashboard → deployment logs.")
-    return 1
+        warn(f"Deployment {dep_id} was {status.lower()} — a newer one may have "
+             "taken over. Continuing to the domain step.")
+
+    # 9) Domain ---------------------------------------------------------------- #
+    step("Domain")
+    inst = client.service_instance(svc_id, env_id)
+    dom_obj = (inst or {}).get("domains") or {}
+    existing = (dom_obj.get("serviceDomains") or []) + (dom_obj.get("customDomains") or [])
+    domain = existing[0].get("domain") if existing else None
+    if domain:
+        info(f"Already has a domain: {domain}")
+    else:
+        domain = client.create_domain(env_id, svc_id)
+        ok(f"Generated: {domain}")
+
+    # 10) Health check ---------------------------------------------------------- #
+    healthy, detail = check_health(domain)
+    if not healthy:
+        print(f"\n{_c('31', 'UNHEALTHY')} — {domain} did not answer "
+              f"{HEALTH_PATH} in time (last: {detail}).")
+        print("  The domain and variables ARE set; check the deployment logs "
+              "in the Railway dashboard.")
+        return 1
+
+    # 11) Summary ---------------------------------------------------------------- #
+    print(f"\n{_c('1;32', 'SUCCESS')} — everything is live.")
+    print(f"  Repo      : {repo}")
+    print(f"  Target    : {target['name']}")
+    print(f"  Domain    : {domain if domain.startswith('http') else 'https://' + domain}")
+    print(f"  Health    : 200 {detail}")
+    print(f"  Variables : {len(REQUIRED_KEYS)} set from {os.path.basename(args.file)}")
+    print("\n  Reminder: rotate the leaked credentials, edit "
+          f"{os.path.basename(args.file)}, then re-run this script.")
+    return 0
 
 
 if __name__ == "__main__":
