@@ -256,6 +256,14 @@ class RailwayClient:
         envs = [e["node"] for e in (project.get("environments") or {}).get("edges") or []]
         return project, services, envs
 
+    def list_projects(self):
+        body = self.gql(
+            "query { projects(first: 100, includeDeleted: false) "
+            "{ edges { node { id name } } } }"
+        )
+        edges = ((body.get("data") or {}).get("projects") or {}).get("edges") or []
+        return [e["node"] for e in edges if e.get("node")]
+
     def service_instance(self, service_id, environment_id, fatal=True):
         body = self.gql(
             """
@@ -276,7 +284,13 @@ class RailwayClient:
         return (body.get("data") or {}).get("serviceInstance")
 
     def find_repo_matches(self, repo):
-        """Scan every project/service/environment for source.repo == repo."""
+        """Scan every project/service/environment for source.repo == repo.
+
+        Returns (matches, services_visible). services_visible=False means the
+        token could not see a SINGLE service anywhere — almost always a
+        restricted-scope token, in which case an empty match list is a blind
+        spot rather than proof the repo isn't deployed.
+        """
         body = self.gql(
             """
             query {
@@ -293,9 +307,12 @@ class RailwayClient:
         projects = [e["node"] for e in
                     ((body.get("data") or {}).get("projects") or {}).get("edges") or []]
         matches = []
+        services_visible = False
         for p in projects:
             envs = [e["node"] for e in (p.get("environments") or {}).get("edges") or []]
             services = [e["node"] for e in (p.get("services") or {}).get("edges") or []]
+            if services:
+                services_visible = True
             for s in services:
                 for env in envs:
                     inst = self.service_instance(s["id"], env["id"], fatal=False)
@@ -310,7 +327,7 @@ class RailwayClient:
                             "env": {"id": env["id"], "name": env["name"]},
                             "instance": inst,
                         })
-        return matches
+        return matches, services_visible
 
     # -- mutations ----------------------------------------------------------- #
 
@@ -874,7 +891,7 @@ def main():
 
     # 4) Find or plan the Railway target -------------------------------------- #
     step("Looking for an existing Railway service for this repo")
-    matches = client.find_repo_matches(repo)
+    matches, services_visible = client.find_repo_matches(repo)
     target, is_new = None, False
     project_name = repo.split("/")[-1]
 
@@ -891,28 +908,60 @@ def main():
             info(f"Found {len(matches)} services built from this repo.")
             target = ask_choice(matches, "service")
     else:
+        if not services_visible:
+            info("Note: no services are visible in any project — if this repo "
+                 "is already deployed, check that this token can see it.")
         info("No Railway service is connected to this repo yet.")
 
     if not target:
-        step("Creating a new Railway project + service")
+        step("Where should the service be created?")
         ws = None
         if len(workspaces) > 1:
             ws = ask_choice(workspaces, "workspace")
         elif workspaces:
             ws = workspaces[0]
             info(f"Workspace: {ws['name']}")
-        try:
-            raw_name = input(f"  Project name [{project_name}]: ").strip()
-        except EOFError:
-            raw_name = ""
-        project_name = raw_name or project_name
-        if args.dry_run:
-            info(f"Would create project '{project_name}' with a service "
-                 f"'{project_name}' from {repo}")
+
+        # Offer existing projects first — recreating inside the original
+        # project keeps its environment, history and settings together.
+        existing = client.list_projects()
+        picked = None
+        if existing and not args.yes:
+            print("\n  Add the service to an existing project, or create a fresh one:")
+            picked = ask_choice(
+                existing + [{"name": "Create a NEW project", "id": None}],
+                "option",
+            )
+        if picked and picked.get("id"):
+            _, _, envs = client.project_details(picked["id"])
+            if not envs:
+                die(f"Project '{picked['name']}' has no environment.", 1)
+            env = envs[0] if len(envs) == 1 else ask_choice(envs, "environment")
+            verb = "Would add" if args.dry_run else "Will add"
+            info(f"{verb} a '{project_name}' service (from {repo}) to project "
+                 f"'{picked['name']}', environment '{env['name']}'")
             target = {
-                "name": f"{project_name} / {project_name} / production (NEW)",
-                "project": {"id": None, "name": project_name},
+                "name": f"{picked['name']} / {project_name} / {env['name']} (NEW)",
+                "project": {"id": picked["id"], "name": picked["name"]},
                 "service": {"id": None, "name": project_name},
+                "env": {"id": env["id"], "name": env["name"]},
+            }
+        else:
+            try:
+                raw_name = input(f"  Project name [{project_name}]: ").strip()
+            except EOFError:
+                raw_name = ""
+            new_project_name = raw_name or project_name
+            verb = "Would create" if args.dry_run else "Will create"
+            info(f"{verb} project '{new_project_name}' with a service "
+                 f"'{new_project_name}' from {repo}")
+            # Plan-only placeholders: project/service id=None tells step 6 to
+            # actually create them after the confirmation. Without this the Plan
+            # section below crashes on target['name'] for non-dry runs.
+            target = {
+                "name": f"{new_project_name} / {new_project_name} / production (NEW)",
+                "project": {"id": None, "name": new_project_name},
+                "service": {"id": None, "name": new_project_name},
                 "env": {"id": None, "name": "production"},
             }
 
@@ -941,30 +990,32 @@ def main():
     # 6) Create target if needed ---------------------------------------------- #
     if target["project"]["id"] is None:
         step("Creating the project")
-        project = client.create_project(project_name, (ws or {}).get("id"))
+        project = client.create_project(target["project"]["name"],
+                                        (ws or {}).get("id"))
         ok(f"Project created: {project['name']} ({project['id']})")
-        _, services, envs = client.project_details(project["id"])
+        target["project"]["id"] = project["id"]
+        _, _, envs = client.project_details(project["id"])
         if not envs:
             die("New project has no environment — check the Railway dashboard.", 1)
-        env = envs[0]
+        target["env"] = {"id": envs[0]["id"], "name": envs[0]["name"]}
+
+    proj_id = target["project"]["id"]
+    env_id = target["env"]["id"]
+
+    if target["service"]["id"] is None:
         step("Creating the service from the repo")
         service, vars_at_create = client.create_service(
-            project["id"], project_name, env["id"], repo,
+            proj_id, target["service"]["name"], env_id, repo,
             {k: values[k] for k in REQUIRED_KEYS},
         )
         ok(f"Service created: {service['name']} ({service['id']})"
            + ("" if vars_at_create else " — variables will be set next"))
-        target = {
-            "name": f"{project['name']} / {service['name']} / {env['name']}",
-            "project": {"id": project["id"], "name": project["name"]},
-            "service": {"id": service["id"], "name": service["name"]},
-            "env": {"id": env["id"], "name": env["name"]},
-        }
+        target["service"]["id"] = service["id"]
+        target["name"] = (f"{target['project']['name']} / {service['name']} / "
+                          f"{target['env']['name']}")
         is_new = True
 
-    proj_id = target["project"]["id"]
     svc_id = target["service"]["id"]
-    env_id = target["env"]["id"]
 
     # 7) Upsert variables ------------------------------------------------------ #
     step("Setting variables on the service")
