@@ -124,20 +124,17 @@ All credentials live as **service variables on Railway** — never in the repo.
 The app reads them via strict `${...}` placeholders and refuses to boot in prod
 if `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` or `JWT_SECRET` are missing.
 
-Required variables:
+Required variables — and **where to get each one** if you don't have it:
 
-```
-DB_URL                          # jdbc:postgresql://<neon-host>/neondb?sslmode=require
-DB_USERNAME
-DB_PASSWORD
-JWT_SECRET                      # >= 32 chars: openssl rand -base64 48
-RESEND_API_KEY                  # raw key (re_...) or its base64 form
-GOOGLE_DRIVE_ROOT_FOLDER_ID
-GOOGLE_DRIVE_CLIENT_ID
-GOOGLE_DRIVE_CLIENT_SECRET
-GOOGLE_DRIVE_REFRESH_TOKEN
-BACKUP_ENCRYPTION_KEY           # 64 hex chars: openssl rand -hex 32
-```
+| Variable | Where to get it |
+|----------|-----------------|
+| `DB_URL` · `DB_USERNAME` · `DB_PASSWORD` | [console.neon.tech](https://console.neon.tech) → project → **Connection details** (use the pooled host: `jdbc:postgresql://<host>/neondb?sslmode=require`; reset the password in the same panel if forgotten) |
+| `JWT_SECRET` | No site — generate: `openssl rand -base64 48` |
+| `RESEND_API_KEY` | [resend.com/api-keys](https://resend.com/api-keys) → Create |
+| `GOOGLE_DRIVE_CLIENT_ID` · `GOOGLE_DRIVE_CLIENT_SECRET` | [console.cloud.google.com/apis/credentials](https://console.cloud.google.com/apis/credentials) → **OAuth 2.0 Client IDs** |
+| `GOOGLE_DRIVE_REFRESH_TOKEN` | From the OAuth flow for the Drive account — easiest via [OAuth Playground](https://developers.google.com/oauthplayground) ("Use your own OAuth credentials" → run a Drive scope → copy `refresh_token`) |
+| `GOOGLE_DRIVE_ROOT_FOLDER_ID` | Last path segment of your Drive folder URL: `drive.google.com/drive/folders/<ID>` |
+| `BACKUP_ENCRYPTION_KEY` | No site — generate: `openssl rand -hex 32` |
 
 **To deploy / feed / rotate them:** run the standalone script (stdlib-only,
 no installs):

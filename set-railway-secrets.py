@@ -491,14 +491,32 @@ def load_creds_file(path):
 
 
 def collect_creds_issues(values):
-    """Return a list of validation problems (empty = all good)."""
+    """Return a list of validation problems (empty = all good).
+
+    Each message carries a "where to get it" hint so a forgotten credential
+    can be recovered without digging through docs.
+    """
+    hints = {
+        "DB_URL": "get it from https://console.neon.tech (Connection details)",
+        "DB_USERNAME": "get it from https://console.neon.tech (Connection details)",
+        "DB_PASSWORD": "get it from https://console.neon.tech (reset it there if forgotten)",
+        "JWT_SECRET": "generate locally: openssl rand -base64 48",
+        "RESEND_API_KEY": "get it from https://resend.com/api-keys",
+        "GOOGLE_DRIVE_ROOT_FOLDER_ID": "last part of the Drive folder URL: "
+                                       "drive.google.com/drive/folders/<id>",
+        "GOOGLE_DRIVE_CLIENT_ID": "get it from https://console.cloud.google.com/apis/credentials",
+        "GOOGLE_DRIVE_CLIENT_SECRET": "get it from https://console.cloud.google.com/apis/credentials",
+        "GOOGLE_DRIVE_REFRESH_TOKEN": "from the OAuth flow — easiest via "
+                                      "https://developers.google.com/oauthplayground",
+        "BACKUP_ENCRYPTION_KEY": "generate locally: openssl rand -hex 32",
+    }
     errors = []
     for key in REQUIRED_KEYS:
         val = values.get(key, "")
         if not val:
-            errors.append(f"{key} is missing or empty")
+            errors.append(f"{key} is missing or empty — {hints[key]}")
         elif PLACEHOLDER_RE.search(val):
-            errors.append(f"{key} still holds a placeholder value")
+            errors.append(f"{key} still holds a placeholder value — {hints[key]}")
 
     db_url = values.get("DB_URL", "")
     if db_url and not db_url.startswith("jdbc:postgresql://"):
