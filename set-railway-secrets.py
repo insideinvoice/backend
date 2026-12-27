@@ -20,6 +20,9 @@ Standalone. Python 3 stdlib only (no pip installs). Flow:
   7. Domain         — generates a public domain if the service has none.
   8. Health check   — hits https://<domain>/api/heartbeat until the app
                       answers 200 {"status":"UP"}.
+  9. Frontend sync  — points the UI repo's .env.production
+                      (VITE_API_BASE_URL) at that domain, commits and
+                      pushes; Netlify rebuilds the site automatically.
 
 Usage:
   python3 set-railway-secrets.py                 # full interactive run
@@ -27,6 +30,8 @@ Usage:
   python3 set-railway-secrets.py --no-deploy     # set variables only
   python3 set-railway-secrets.py --yes           # skip confirmations
   python3 set-railway-secrets.py --file PATH     # use a different creds file
+  python3 set-railway-secrets.py --skip-frontend # don't touch the UI repo
+  python3 set-railway-secrets.py --frontend-repo URL  # other UI repo
   RAILWAY_TOKEN=... python3 set-railway-secrets.py   # skip sign-in prompts
 
 Exit codes: 0 = success, 1 = Railway/API failure, 2 = config/validation error.
@@ -37,8 +42,11 @@ import getpass
 import json
 import os
 import re
+import shutil
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +58,12 @@ DEFAULT_REPO_URL = "https://github.com/insideinvoice/backend.git"
 APP_PORT = 8080  # Dockerfile EXPOSEs 8080; Spring default
 HEALTH_PATH = "/api/heartbeat"  # HealthController -> 200 {"status":"UP"}
 USER_AGENT = "inside-invoice-deploy/2.0"
+# The UI reads its API base URL from the COMMITTED .env.production
+# (src/config/api.js -> import.meta.env.VITE_API_BASE_URL) and Netlify
+# rebuilds on every push, so updating that one line is the whole handoff.
+DEFAULT_FRONTEND_REPO = "https://github.com/insideinvoice/ui.git"
+FRONTEND_ENV_FILE = ".env.production"
+FRONTEND_URL_KEY = "VITE_API_BASE_URL"
 
 
 def _build_ssl_context():
@@ -825,6 +839,143 @@ def check_health(domain, timeout_s=300):
 # Main
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# Frontend sync — point the UI at whatever domain we just produced
+# --------------------------------------------------------------------------- #
+
+def set_frontend_url(text, url):
+    """Return text with VITE_API_BASE_URL=url (comments and order kept)."""
+    replacement = f"{FRONTEND_URL_KEY}={url}"
+    out, found = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith(FRONTEND_URL_KEY + "="):
+            out.append(replacement)
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(replacement)
+    return "\n".join(out) + "\n"
+
+
+def _git(args, cwd=None):
+    return subprocess.run(["git"] + args, cwd=cwd,
+                          capture_output=True, text=True)
+
+
+def _clone_urls(repo_url):
+    """The URL as given, plus its https/ssh twin — a fresh machine usually
+    has only one of credential helper / ssh key configured."""
+    repo = _norm_repo(parse_repo(repo_url))
+    urls = [repo_url]
+    if repo:
+        for alt in (f"https://github.com/{repo}.git",
+                    f"git@github.com:{repo}.git"):
+            if alt not in urls:
+                urls.append(alt)
+    return urls
+
+
+def sync_frontend(api_url, repo_url, push=True):
+    """Clone the UI repo, set VITE_API_BASE_URL to api_url, commit, push.
+
+    Returns "updated" | "unchanged" | "failed". Environment problems (no
+    git, clone/push rejected) become warnings, not exceptions: a healthy
+    backend must never be reported as a failure just because the UI sync
+    could not run.
+    """
+    tmp = tempfile.mkdtemp(prefix="ii-frontend-")
+    try:
+        clone_dir = os.path.join(tmp, "ui")
+        last_err = ""
+        for url in _clone_urls(repo_url):
+            if os.path.isdir(clone_dir):
+                shutil.rmtree(clone_dir, ignore_errors=True)
+            proc = _git(["clone", "--depth", "1", url, clone_dir])
+            if proc.returncode == 0:
+                break
+            last_err = (proc.stderr or proc.stdout or "").strip()
+        else:
+            tail = last_err.splitlines()[-1] if last_err else "unknown git error"
+            warn(f"Could not clone the frontend repo — {tail}")
+            warn(f"Frontend NOT updated. Set {FRONTEND_URL_KEY}={api_url} "
+                 "in the UI repo, commit and push manually.")
+            return "failed"
+
+        env_path = os.path.join(clone_dir, FRONTEND_ENV_FILE)
+        if not os.path.isfile(env_path):
+            warn(f"{FRONTEND_ENV_FILE} not found in {repo_url} — "
+                 "frontend NOT updated.")
+            return "failed"
+
+        with open(env_path, encoding="utf-8") as fh:
+            current_text = fh.read()
+        m = re.search(rf"^{re.escape(FRONTEND_URL_KEY)}=(.*)$",
+                      current_text, re.M)
+        current = m.group(1).strip() if m else ""
+        if current == api_url:
+            info(f"{FRONTEND_ENV_FILE} already points at {api_url}")
+            return "unchanged"
+
+        with open(env_path, "w", encoding="utf-8") as fh:
+            fh.write(set_frontend_url(current_text, api_url))
+
+        branch = _git(["rev-parse", "--abbrev-ref", "HEAD"],
+                      cwd=clone_dir).stdout.strip()
+        _git(["add", FRONTEND_ENV_FILE], cwd=clone_dir)
+        msg = f"chore(api): point {FRONTEND_URL_KEY} at {api_url}"
+        commit = _git(["commit", "-m", msg], cwd=clone_dir)
+        if commit.returncode != 0:
+            err = (commit.stderr or commit.stdout or "").strip()
+            if "nothing to commit" in err:
+                info(f"{FRONTEND_ENV_FILE} already correct — nothing to push.")
+                return "unchanged"
+            # No git identity configured (fresh machine) — retry with a
+            # deterministic one so the run still completes.
+            commit = _git(["-c", "user.name=Inside Invoice Deploy",
+                           "-c", "user.email=deploy@insideinvoice.com",
+                           "commit", "-m", msg], cwd=clone_dir)
+            if commit.returncode != 0:
+                err = (commit.stderr or commit.stdout or "").strip()
+                tail = err.splitlines()[-1] if err else "unknown git error"
+                warn(f"git commit failed — {tail}")
+                warn(f"Frontend NOT updated. Set {FRONTEND_URL_KEY}={api_url} "
+                     "manually and push.")
+                return "failed"
+
+        if not push:
+            info("Push disabled — change is only in the temp clone.")
+            return "updated"
+
+        # Push may need a different scheme than the clone did: HTTPS clones
+        # work anonymously on public repos but 403 on push, while the ssh
+        # twin works when a key is configured (and vice versa).
+        tried, push_err = [], ""
+        for url in _clone_urls(repo_url):
+            if url in tried:
+                continue
+            tried.append(url)
+            pushed = _git(["push", url, f"HEAD:refs/heads/{branch}"],
+                          cwd=clone_dir)
+            if pushed.returncode == 0:
+                ok(f"{FRONTEND_ENV_FILE}: {current or '(unset)'} -> {api_url}")
+                info(f"Pushed to {url} ({branch}) — Netlify rebuilds "
+                     "automatically.")
+                return "updated"
+            push_err = (pushed.stderr or pushed.stdout or "").strip()
+
+        tail = push_err.splitlines()[-1] if push_err else "unknown git error"
+        warn(f"git push failed — {tail}")
+        warn(f"The commit exists only in a temp clone; set "
+             f"{FRONTEND_URL_KEY}={api_url} in the UI repo and push "
+             "manually.")
+        return "failed"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Sign in to Railway, feed credentials from railway-creds.env, "
@@ -839,6 +990,12 @@ def main():
     parser.add_argument("--no-deploy", action="store_true",
                         help="set variables only — no deploy/domain/health "
                              "(a brand-new service still starts its first build)")
+    parser.add_argument("--skip-frontend", action="store_true",
+                        help="don't update the UI repo's .env.production "
+                             "after the health check")
+    parser.add_argument("--frontend-repo", default=DEFAULT_FRONTEND_REPO,
+                        help="UI repo to point at the new domain "
+                             "(default: insideinvoice/ui)")
     args = parser.parse_args()
 
     print(_c("1;35", "Inside Invoice → Railway deployer"))
@@ -977,7 +1134,8 @@ def main():
     if args.no_deploy:
         actions.append("STOP before deploy (--no-deploy)")
     else:
-        actions += ["deploy", "generate domain (if missing)", "health check"]
+        actions += ["deploy", "generate domain (if missing)", "health check",
+                    "update frontend URL + push"]
     print(f"  Action     : {' -> '.join(actions)}")
 
     if args.dry_run:
@@ -1105,15 +1263,36 @@ def main():
               "in the Railway dashboard.")
         return 1
 
-    # 11) Summary ---------------------------------------------------------------- #
+    # 11) Frontend sync -------------------------------------------------------- #
+    api_url = (domain if domain.startswith("http") else "https://" + domain) + "/api"
+    frontend = "skipped"
+    if args.skip_frontend:
+        info("Skipping the frontend URL sync (--skip-frontend).")
+    else:
+        step("Pointing the frontend at the new backend URL")
+        if args.yes or confirm("Update the frontend's .env.production and push?",
+                               default_yes=True):
+            frontend = sync_frontend(api_url, args.frontend_repo, push=True)
+        else:
+            info("Frontend left untouched.")
+
+    # 12) Summary ---------------------------------------------------------------- #
     print(f"\n{_c('1;32', 'SUCCESS')} — everything is live.")
     print(f"  Repo      : {repo}")
     print(f"  Target    : {target['name']}")
     print(f"  Domain    : {domain if domain.startswith('http') else 'https://' + domain}")
     print(f"  Health    : 200 {detail}")
     print(f"  Variables : {len(REQUIRED_KEYS)} set from {os.path.basename(args.file)}")
-    print("\n  Reminder: rotate the leaked credentials, edit "
-          f"{os.path.basename(args.file)}, then re-run this script.")
+    fe_line = {
+        "updated":   f"pushed — {api_url}",
+        "unchanged": f"already correct — {api_url}",
+        "failed":    "NOT updated — see warnings above",
+        "skipped":   "skipped",
+    }[frontend]
+    print(f"  Frontend  : {fe_line}")
+    if frontend != "failed":
+        print("\n  Reminder: rotate the leaked credentials, edit "
+              f"{os.path.basename(args.file)}, then re-run this script.")
     return 0
 
 

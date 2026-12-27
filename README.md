@@ -150,7 +150,11 @@ the API) → **GitHub repo** (default `insideinvoice/backend`) → optional
 typing replaces it — saved back to `railway-creds.env`) → finds or creates the
 Railway service for that repo → sets all variables → **deploys automatically**
 → **generates a public domain** if missing → **health-checks**
-`/api/heartbeat` until the app answers `200 {"status":"UP"}`.
+`/api/heartbeat` until the app answers `200 {"status":"UP"}` → **updates the
+frontend**: clones `insideinvoice/ui`, writes that domain into
+`.env.production` (`VITE_API_BASE_URL`), commits and pushes — Netlify
+rebuilds the site automatically. Skip the last step with `--skip-frontend`,
+or point it at another UI repo with `--frontend-repo URL`.
 
 Copy `railway-creds.env.example` → `railway-creds.env` once, fill it with your
 rotated credentials; edit that file whenever a credential changes and re-run.
